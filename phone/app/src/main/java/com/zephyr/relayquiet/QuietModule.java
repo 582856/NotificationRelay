@@ -74,12 +74,145 @@ public final class QuietModule extends XposedModule {
                 if (INSTALLED.compareAndSet(false, true)) {
                     try {
                         Context context = (Context) chain.getArg(0);
-                        if (sender) installSender(context); else installWakeGate(context);
+                        if (sender) {
+                            installCloudDiagnostics(context.getClassLoader());
+                            installCloudEnvelope(context);
+                            installCloudRoute(context);
+                            installSender(context);
+                        } else installWakeGate(context);
                     } catch (Throwable e) { failure("install", e); }
                 }
                 return result;
             });
         } catch (Throwable e) { failure("attach", e); }
+    }
+
+    private void installCloudRoute(Context context) {
+        try {
+            ClassLoader loader = context.getClassLoader();
+            Class<?> owner = loader.loadClass("com.xiaomi.dist.notification.listener.handle.NotificationHandler");
+            Class<?> subscription = loader.loadClass("com.xiaomi.dist.notification.common.data.DeviceSubInfo");
+            Class<?> networking = loader.loadClass("com.xiaomi.continuity.networking.NetworkingManager");
+            Class<?> device = loader.loadClass("com.xiaomi.continuity.networking.TrustedDeviceInfo");
+            Class<?> mirror = loader.loadClass("com.xiaomi.mirror.synergy.MiuiSynergySdk");
+            Class<?> encryption = loader.loadClass("com.xiaomi.dist.notification.trans.encryption.EncryptionKeyManager");
+            Method type = method(subscription, "getDeviceType");
+            Method id = method(subscription, "getDeviceId");
+            Method manager = method(networking, "getInstance", Context.class);
+            Method trusted = method(networking, "getTrustedDeviceInfo", String.class);
+            Method wlan = method(device, "hasWlan");
+            Method restricted = method(device, "hasRestrictedWlan");
+            Method mirrorInstance = method(mirror, "getInstance");
+            Method mirrorType = method(mirror, "getShowMirrorType", Context.class, String.class);
+            Method ready = method(encryption, "hasEnabledEncryptionKey");
+            Method remote = method(owner, "transNotificationToRemote", StatusBarNotification.class, subscription);
+            hook(method(owner, "transNotificationToNearby", StatusBarNotification.class, subscription)).intercept(chain -> {
+                boolean cloud = false;
+                try {
+                    Object target = chain.getArg(1);
+                    if (Integer.valueOf(2).equals(type.invoke(target))) {
+                        String targetId = (String) id.invoke(target);
+                        if (targetId != null && !targetId.isEmpty()) {
+                            Object peer = trusted.invoke(manager.invoke(null, context), targetId);
+                            boolean local = peer != null && (Boolean.TRUE.equals(wlan.invoke(peer))
+                                    || Boolean.TRUE.equals(restricted.invoke(peer)));
+                            if (!local) local = ((Number) mirrorType.invoke(mirrorInstance.invoke(null), context, targetId)).intValue() != 0;
+                            // Use the existing encrypted cloud path only after stock subscription/key exchange.
+                            if (!local) cloud = Boolean.TRUE.equals(ready.invoke(
+                                    encryption.getConstructor(Context.class, String.class).newInstance(context, targetId)));
+                        }
+                    }
+                } catch (Throwable error) { failure("cloud route selection", error); }
+                if (!cloud) return chain.proceed();
+                // Select one transport before enqueueing; a cloud response does not prove tablet delivery.
+                remote.invoke(chain.getThisObject(), chain.getArg(0), chain.getArg(1));
+                Log.i(TAG, "tablet encrypted cloud route selected");
+                return null;
+            });
+            Log.i(TAG, "tablet cloud route hook installed");
+        } catch (Throwable error) { failure("cloud route hook", error); }
+    }
+
+    private void installCloudEnvelope(Context context) {
+        try {
+            ClassLoader loader = context.getClassLoader();
+            Class<?> builder = loader.loadClass("com.xiaomi.dist.notification.listener.handle.NotificationBuilder");
+            Class<?> subscription = loader.loadClass("com.xiaomi.dist.notification.common.data.DeviceSubInfo");
+            Class<?> device = loader.loadClass("com.xiaomi.continuity.networking.TrustedDeviceInfo");
+            Class<?> plain = loader.loadClass("com.xiaomi.dist.notification.listener.data.NotificationTransMessage$MessageContent$PlainMessage");
+            Class<?> catalog = loader.loadClass("com.xiaomi.dist.notification.handler.utils.AppPkgId");
+            Set<?> stockApps = Set.copyOf((java.util.List<?>) method(catalog, "getMiPackageList", Context.class).invoke(null, context));
+            Method type = method(subscription, "getDeviceType");
+            Field app = plain.getDeclaredField("packageName");
+            app.setAccessible(true);
+            hook(method(builder, "buildPlainMessage", StatusBarNotification.class, subscription, device, String.class, int.class))
+                    .intercept(chain -> {
+                Object result = chain.proceed();
+                try {
+                    StatusBarNotification incoming = (StatusBarNotification) chain.getArg(0);
+                    if (result != null && !stockApps.contains(incoming.getPackageName())
+                            && Integer.valueOf(2).equals(type.invoke(chain.getArg(1)))) {
+                        // One-variable cloud validation probe; the encrypted notification keeps its real source.
+                        // Keep the source identity inside encryption; stock sender eligibility runs before this builder.
+                        app.set(result, "com.tencent.mm");
+                        if (!"com.tencent.mm".equals(app.get(result))) throw new IllegalStateException();
+                    }
+                } catch (Throwable error) { failure("cloud envelope", error); }
+                return result;
+            });
+            Log.i(TAG, "cloud envelope hook installed");
+        } catch (Throwable error) { failure("cloud envelope hook", error); }
+    }
+
+    private void installCloudDiagnostics(ClassLoader loader) {
+        try {
+            Class<?> response = loader.loadClass("com.xiaomi.dist.notification.common.cloud.data.ResponseBody");
+            Class<?> params = loader.loadClass("com.xiaomi.dist.notification.common.cloud.data.RequestParams");
+            Class<?> callback = loader.loadClass("com.xiaomi.dist.notification.listener.handle.NotificationHandler$1");
+            Method code = method(response, "getCode");
+            Method sourceApp = method(params, "getOtherParams", String.class);
+            hook(method(callback, "onSuccess", int.class, response, params)).intercept(chain -> {
+                Object body = chain.getArg(1);
+                boolean testApp = "com.xingin.xhs".equals(sourceApp.invoke(chain.getArg(2), "packageName"));
+                Log.i(TAG, "cloud notify response=" + (body == null ? -1 : code.invoke(body)) + " test_xhs=" + testApp);
+                if (body != null && ((Number) code.invoke(body)).intValue() != 0) {
+                    // Only emit fixed error categories; never log server text or request/payload data.
+                    for (String fieldName : new String[] { "getReason", "getDescription" }) {
+                        String text = (String) method(response, fieldName).invoke(body);
+                        String value = text == null ? "" : text.toLowerCase(java.util.Locale.ROOT);
+                        StringBuilder categories = new StringBuilder();
+                        for (String word : new String[] { "invalid", "param", "missing", "not found", "empty", "device", "target", "sender", "data", "json", "subscribe", "subscription", "permission", "forbidden", "unsupported", "token", "signature", "register", "limit", "error", "fail", "app", "push", "account", "login", "success", "参数", "过期", "重复", "频繁", "限流", "签名", "鉴权", "权限", "订阅", "注册", "设备", "数据", "内容", "平台", "支持", "校验", "时间", "失败", "账号", "账户", "登录", "系统", "异常", "网络", "推送", "成功", "白名单", "黑名单", "非法", "绑定", "接收", "发送", "限制", "超出", "无效", "有效", "未开启", "关闭" })
+                            if (value.contains(word)) categories.append(word).append('|');
+                        Log.i(TAG, "cloud notify " + fieldName + " categories=" + categories + " empty=" + value.isEmpty());
+                    }
+                }
+                return chain.proceed();
+            });
+            hook(method(callback, "onFailure", int.class, String.class)).intercept(chain -> {
+                Log.w(TAG, "cloud notify failure=" + chain.getArg(0));
+                return chain.proceed();
+            });
+            Class<?> client = loader.loadClass("com.xiaomi.dist.notification.common.cloud.NotificationToCloudClient");
+            Class<?> responseCallback = loader.loadClass("com.xiaomi.dist.notification.common.cloud.NetworkHelper$ResponseCallback");
+            hook(method(client, "sendMessageToCloud", String.class, String.class, String.class, String.class, responseCallback))
+                    .intercept(chain -> {
+                Log.i(TAG, "cloud notify submitted");
+                return chain.proceed();
+            });
+            Class<?> builder = loader.loadClass("com.xiaomi.dist.notification.listener.handle.NotificationBuilder");
+            Class<?> subscription = loader.loadClass("com.xiaomi.dist.notification.common.data.DeviceSubInfo");
+            hook(method(builder, "buildTransNotification", StatusBarNotification.class, subscription)).intercept(chain -> {
+                StatusBarNotification incoming = (StatusBarNotification) chain.getArg(0);
+                if ("com.xingin.xhs".equals(incoming.getPackageName()))
+                    Log.i(TAG, "cloud test_xhs id_negative=" + (incoming.getId() < 0) + " id_zero=" + (incoming.getId() == 0));
+                try { return chain.proceed(); }
+                catch (Throwable error) {
+                    failure("cloud message build", error);
+                    throw error;
+                }
+            });
+            Log.i(TAG, "cloud send diagnostics installed");
+        } catch (Throwable error) { failure("cloud send diagnostics", error); }
     }
 
     private void installSender(Context context) throws Exception {

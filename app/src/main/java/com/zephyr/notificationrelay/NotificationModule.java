@@ -148,6 +148,7 @@ public final class NotificationModule extends XposedModule {
         installSubscriptionDiagnostics(loader);
         installNotificationClickHook(loader);
         installScreenOffFilter(context, loader);
+        installCloudReceiver(context, loader);
         try { new ScreenStatePublisher().install(this, context); }
         catch (Throwable e) { failure("screen state publisher hook", e); }
         try {
@@ -393,12 +394,108 @@ public final class NotificationModule extends XposedModule {
             // Check the current screen state at both transport entries, before parsing message data.
             for (Method entry : new Method[] { encrypted, direct }) {
                 hook(entry).intercept(chain -> {
-                    if (!power.isInteractive()) return null;
+                    if (!power.isInteractive()) {
+                        Log.i(TAG, "notification receive blocked by screen off");
+                        return null;
+                    }
                     return chain.proceed();
                 });
             }
             Log.i(TAG, "screen-off notification filter installed");
         } catch (Throwable e) { failure("screen-off notification filter", e); }
+    }
+
+    private void installCloudReceiver(Context context, ClassLoader loader) {
+        try {
+            Class<?> setting = loader.loadClass("com.xiaomi.dist.notification.common.setting.NotificationTransSetting");
+            Method enabled = method(setting, "isPadSwitchEnabled", Context.class);
+            Class<?> processor = loader.loadClass("com.xiaomi.dist.notification.trans.client.receive.NotificationProcessor");
+            Class<?> catalog = loader.loadClass("com.xiaomi.dist.notification.handler.utils.AppPkgId");
+            Set<?> stockApps = Set.copyOf((List<?>) method(catalog, "getMiPackageList", Context.class).invoke(null, context));
+            Class<?> client = loader.loadClass("com.xiaomi.dist.notification.common.cloud.NotificationToCloudClient");
+            Class<?> responseCallback = loader.loadClass("com.xiaomi.dist.notification.common.cloud.NetworkHelper$ResponseCallback");
+            hook(method(client, "subscribe", String.class, String.class, List.class, responseCallback)).intercept(chain -> {
+                // Add a transport carrier only to the cloud request, keeping the user's real app switches unchanged.
+                List<String> requested = (List<String>) chain.getArg(2);
+                return chain.proceed(new Object[] { chain.getArg(0), chain.getArg(1),
+                        CloudRelayApps.subscriptions(requested, stockApps), chain.getArg(3) });
+            });
+            hook(method(processor, "isCrossDeviceNotifyAllowed", Context.class)).intercept(chain -> {
+                Object result = chain.proceed();
+                // The cloud entry has the account/privacy checks but lacks the tablet's master switch.
+                return Boolean.TRUE.equals(result) && Boolean.TRUE.equals(enabled.invoke(null, chain.getArg(0)));
+            });
+            Class<?> registration = loader.loadClass("com.xiaomi.dist.notification.trans.client.receive.mipush.MiPushRegister");
+            Method register = method(registration, "registerPush", Context.class);
+            // Run after Application.onCreate, using the stock MiPush registration and account handling.
+            new Handler(Looper.getMainLooper()).post(() -> {
+                try {
+                    if (!Boolean.TRUE.equals(enabled.invoke(null, context))
+                            || android.provider.Settings.Secure.getInt(context.getContentResolver(),
+                                    "pref_key_connectivity_service_state", 0) != 1
+                            || android.provider.Settings.Secure.getInt(context.getContentResolver(),
+                                    "settings_key_interconnection_privacy_state", 0) != 1) return;
+                    register.invoke(null, context);
+                    Log.i(TAG, "tablet cloud push registration requested");
+                    RelayDiagnostics.note("cloud_push_registration_requested");
+                } catch (Throwable error) { failure("cloud push registration", error); }
+            });
+            Class<?> response = loader.loadClass("com.xiaomi.dist.notification.common.cloud.data.ResponseBody");
+            Class<?> params = loader.loadClass("com.xiaomi.dist.notification.common.cloud.data.RequestParams");
+            Class<?> callback = loader.loadClass("com.xiaomi.dist.notification.trans.client.receive.mipush.MiPushMessageReceiver$1");
+            Method code = method(response, "getCode");
+            hook(method(callback, "onSuccess", int.class, response, params)).intercept(chain -> {
+                Object result = chain.proceed();
+                Object body = chain.getArg(1);
+                Log.i(TAG, "cloud push registration response=" + (body == null ? -1 : code.invoke(body)));
+                return result;
+            });
+            hook(method(callback, "onFailure", int.class, String.class)).intercept(chain -> {
+                Log.w(TAG, "cloud push registration failure=" + chain.getArg(0));
+                return chain.proceed();
+            });
+            hook(method(processor, "processorNotification", String.class)).intercept(chain -> {
+                Log.i(TAG, "cloud notification processing entered");
+                return chain.proceed();
+            });
+            Class<?> content = loader.loadClass("com.xiaomi.dist.notification.listener.data.NotificationTransMessage$MessageContent");
+            Class<?> plain = loader.loadClass("com.xiaomi.dist.notification.listener.data.NotificationTransMessage$MessageContent$PlainMessage");
+            Class<?> message = loader.loadClass("com.xiaomi.dist.notification.common.data.NotificationMessage");
+            Method plainMessage = method(content, "plainMessage");
+            Method sourcePackage = method(message, "getPackageName");
+            Field envelopePackage = plain.getDeclaredField("packageName");
+            envelopePackage.setAccessible(true);
+            hook(method(processor, "decryptMessage", content)).intercept(chain -> {
+                Object result = chain.proceed();
+                Log.i(TAG, "cloud notification decrypted=" + (result != null));
+                if (result == null) return null;
+                try {
+                    Object envelope = plainMessage.invoke(chain.getArg(0));
+                    String outer = (String) envelopePackage.get(envelope);
+                    String source = (String) sourcePackage.invoke(result);
+                    if (!CloudRelayApps.validSource(outer, source, stockApps)) {
+                        Log.w(TAG, "cloud notification source mismatch rejected");
+                        return null;
+                    }
+                    if (!source.equals(outer)) {
+                        // The original account, subscription and mirror checks must see the authenticated real source.
+                        envelopePackage.set(envelope, source);
+                        if (!source.equals(envelopePackage.get(envelope))) return null;
+                        Log.i(TAG, "cloud notification real source restored");
+                    }
+                } catch (Throwable error) {
+                    failure("cloud source validation", error);
+                    return null;
+                }
+                return result;
+            });
+            hook(method(processor, "shouldFilterNotification", String.class, content)).intercept(chain -> {
+                Object result = chain.proceed();
+                Log.i(TAG, "cloud notification filtered=" + result);
+                return result;
+            });
+            Log.i(TAG, "tablet cloud receiver hooks installed");
+        } catch (Throwable error) { failure("cloud receiver hooks", error); }
     }
 
     /**
@@ -935,6 +1032,14 @@ public final class NotificationModule extends XposedModule {
                 return chain.proceed();
             });
             Class<?> cloudCallback = loader.loadClass("com.xiaomi.dist.notification.trans.client.sub.SubscribeController$2");
+            Class<?> response = loader.loadClass("com.xiaomi.dist.notification.common.cloud.data.ResponseBody");
+            Class<?> params = loader.loadClass("com.xiaomi.dist.notification.common.cloud.data.RequestParams");
+            Method responseCode = method(response, "getCode");
+            hook(method(cloudCallback, "onSuccess", int.class, response, params)).intercept(chain -> {
+                Object body = chain.getArg(1);
+                Log.i(TAG, "cloud subscribe response=" + (body == null ? -1 : responseCode.invoke(body)));
+                return chain.proceed();
+            });
             hook(method(cloudCallback, "onFailure", int.class, String.class)).intercept(chain -> {
                 Log.i(TAG, "cloud subscribe failure code=" + chain.getArg(0));
                 return chain.proceed();
