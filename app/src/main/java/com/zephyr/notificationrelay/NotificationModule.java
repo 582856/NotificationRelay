@@ -130,6 +130,8 @@ public final class NotificationModule extends XposedModule {
             return;
         }
         if (SYSTEM_UI.equals(process)) {
+            try { com.zephyr.islandsync.IslandSender.install(this, context, true, false); }
+            catch (Throwable e) { failure("island capture", e); }
             installStatusBarIconHook(context, loader);
             installStatusBarAppGrouping(loader);
             installGroupSummaryIconHook(loader);
@@ -146,6 +148,10 @@ public final class NotificationModule extends XposedModule {
             return;
         }
         installSubscriptionDiagnostics(loader);
+        try { com.zephyr.islandsync.IslandSender.install(this, context, false, false); }
+        catch (Throwable e) { failure("island sender", e); }
+        try { com.zephyr.islandsync.IslandReceiver.install(this, context, false); }
+        catch (Throwable e) { failure("island receiver", e); }
         installNotificationClickHook(loader);
         installScreenOffFilter(context, loader);
         installCloudReceiver(context, loader);
@@ -410,16 +416,6 @@ public final class NotificationModule extends XposedModule {
             Class<?> setting = loader.loadClass("com.xiaomi.dist.notification.common.setting.NotificationTransSetting");
             Method enabled = method(setting, "isPadSwitchEnabled", Context.class);
             Class<?> processor = loader.loadClass("com.xiaomi.dist.notification.trans.client.receive.NotificationProcessor");
-            Class<?> catalog = loader.loadClass("com.xiaomi.dist.notification.handler.utils.AppPkgId");
-            Set<?> stockApps = Set.copyOf((List<?>) method(catalog, "getMiPackageList", Context.class).invoke(null, context));
-            Class<?> client = loader.loadClass("com.xiaomi.dist.notification.common.cloud.NotificationToCloudClient");
-            Class<?> responseCallback = loader.loadClass("com.xiaomi.dist.notification.common.cloud.NetworkHelper$ResponseCallback");
-            hook(method(client, "subscribe", String.class, String.class, List.class, responseCallback)).intercept(chain -> {
-                // Add a transport carrier only to the cloud request, keeping the user's real app switches unchanged.
-                List<String> requested = (List<String>) chain.getArg(2);
-                return chain.proceed(new Object[] { chain.getArg(0), chain.getArg(1),
-                        CloudRelayApps.subscriptions(requested, stockApps), chain.getArg(3) });
-            });
             hook(method(processor, "isCrossDeviceNotifyAllowed", Context.class)).intercept(chain -> {
                 Object result = chain.proceed();
                 // The cloud entry has the account/privacy checks but lacks the tablet's master switch.
@@ -473,15 +469,9 @@ public final class NotificationModule extends XposedModule {
                     Object envelope = plainMessage.invoke(chain.getArg(0));
                     String outer = (String) envelopePackage.get(envelope);
                     String source = (String) sourcePackage.invoke(result);
-                    if (!CloudRelayApps.validSource(outer, source, stockApps)) {
+                    if (source == null || source.isBlank() || !source.equals(outer)) {
                         Log.w(TAG, "cloud notification source mismatch rejected");
                         return null;
-                    }
-                    if (!source.equals(outer)) {
-                        // The original account, subscription and mirror checks must see the authenticated real source.
-                        envelopePackage.set(envelope, source);
-                        if (!source.equals(envelopePackage.get(envelope))) return null;
-                        Log.i(TAG, "cloud notification real source restored");
                     }
                 } catch (Throwable error) {
                     failure("cloud source validation", error);

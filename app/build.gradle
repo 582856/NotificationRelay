@@ -11,8 +11,8 @@ android {
         applicationId 'com.zephyr.notificationrelay'
         minSdk 33
         targetSdk 36
-        versionCode 27
-        versionName '0.1.26'
+        versionCode 39
+        versionName '0.1.38-beta.1'
         buildConfigField 'boolean', 'RELAY_DIAGNOSTICS', 'false'
     }
     signingConfigs {
@@ -50,4 +50,7 @@ dependencies {
     compileOnly project(':libxposed-stubs')
     implementation 'androidx.activity:activity-compose:1.13.0'
     implementation 'top.yukonga.miuix.kmp:miuix-ui-android:0.9.3'
+    implementation 'top.yukonga.miuix.kmp:miuix-preference-android:0.9.3'
+    implementation 'top.yukonga.miuix.kmp:miuix-blur-android:0.9.3'
+    implementation 'top.yukonga.miuix.kmp:miuix-icons-android:0.9.3'
 }

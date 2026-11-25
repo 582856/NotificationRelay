@@ -21,6 +21,10 @@ public final class RelayAppProvider extends ContentProvider {
     }
 
     @Override public Bundle call(String method, String arg, Bundle extras) {
+        if ("readIslandSettings".equals(method)) {
+            checkReader();
+            return IslandPreferences.snapshot(getContext());
+        }
         if (!BuildConfig.RELAY_DIAGNOSTICS || !"appendDiagnostic".equals(method)) return super.call(method, arg, extras);
         boolean allowed = Binder.getCallingUid() == Process.myUid();
         String[] callers = getContext().getPackageManager().getPackagesForUid(Binder.getCallingUid());

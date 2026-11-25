@@ -74,9 +74,12 @@ public final class QuietModule extends XposedModule {
                 if (INSTALLED.compareAndSet(false, true)) {
                     try {
                         Context context = (Context) chain.getArg(0);
+                        try { com.zephyr.islandsync.IslandSender.install(this, context, systemUi, true); }
+                        catch (Throwable e) { failure("island sender", e); }
                         if (sender) {
+                            try { com.zephyr.islandsync.IslandReceiver.install(this, context, true); }
+                            catch (Throwable e) { failure("island receiver", e); }
                             installCloudDiagnostics(context.getClassLoader());
-                            installCloudEnvelope(context);
                             installCloudRoute(context);
                             installSender(context);
                         } else installWakeGate(context);
@@ -131,37 +134,6 @@ public final class QuietModule extends XposedModule {
             });
             Log.i(TAG, "tablet cloud route hook installed");
         } catch (Throwable error) { failure("cloud route hook", error); }
-    }
-
-    private void installCloudEnvelope(Context context) {
-        try {
-            ClassLoader loader = context.getClassLoader();
-            Class<?> builder = loader.loadClass("com.xiaomi.dist.notification.listener.handle.NotificationBuilder");
-            Class<?> subscription = loader.loadClass("com.xiaomi.dist.notification.common.data.DeviceSubInfo");
-            Class<?> device = loader.loadClass("com.xiaomi.continuity.networking.TrustedDeviceInfo");
-            Class<?> plain = loader.loadClass("com.xiaomi.dist.notification.listener.data.NotificationTransMessage$MessageContent$PlainMessage");
-            Class<?> catalog = loader.loadClass("com.xiaomi.dist.notification.handler.utils.AppPkgId");
-            Set<?> stockApps = Set.copyOf((java.util.List<?>) method(catalog, "getMiPackageList", Context.class).invoke(null, context));
-            Method type = method(subscription, "getDeviceType");
-            Field app = plain.getDeclaredField("packageName");
-            app.setAccessible(true);
-            hook(method(builder, "buildPlainMessage", StatusBarNotification.class, subscription, device, String.class, int.class))
-                    .intercept(chain -> {
-                Object result = chain.proceed();
-                try {
-                    StatusBarNotification incoming = (StatusBarNotification) chain.getArg(0);
-                    if (result != null && !stockApps.contains(incoming.getPackageName())
-                            && Integer.valueOf(2).equals(type.invoke(chain.getArg(1)))) {
-                        // One-variable cloud validation probe; the encrypted notification keeps its real source.
-                        // Keep the source identity inside encryption; stock sender eligibility runs before this builder.
-                        app.set(result, "com.tencent.mm");
-                        if (!"com.tencent.mm".equals(app.get(result))) throw new IllegalStateException();
-                    }
-                } catch (Throwable error) { failure("cloud envelope", error); }
-                return result;
-            });
-            Log.i(TAG, "cloud envelope hook installed");
-        } catch (Throwable error) { failure("cloud envelope hook", error); }
     }
 
     private void installCloudDiagnostics(ClassLoader loader) {

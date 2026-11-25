@@ -10,7 +10,7 @@
         android:icon="@drawable/ic_module" android:allowBackup="false"
         android:supportsRtl="true">
         <activity android:name=".ModuleSettingsActivity" android:exported="true"
-            android:theme="@style/Theme.NotificationRelay.Sheet"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar"
             android:excludeFromRecents="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
